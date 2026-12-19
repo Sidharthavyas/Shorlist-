@@ -1,9 +1,9 @@
 import { MongoClient, Binary } from 'mongodb';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
-import {catalogCollection,mirrorCatalog} from './job-catalog.mjs';
+import {catalogCollection,mirrorCatalog,retentionMs,pruneOnce} from './job-catalog.mjs';
 
-let connection;
+let connection,ttl,cleanup;
 async function objects(){
   const uri=process.env.MONGODB_URI;
   if(!uri)throw Error('MONGODB_NOT_CONFIGURED');
@@ -12,7 +12,15 @@ async function objects(){
     connection=client.connect().catch(error=>{connection=undefined;throw error;});
   }
   const client=await connection;
-  return client.db(process.env.MONGODB_DATABASE||'shortlist').collection('private_files');
+  const collection=client.db(process.env.MONGODB_DATABASE||'shortlist').collection('private_files');
+  // Only job objects get expiresAt; profile and resume files never expire.
+  ttl??=collection.createIndex({expiresAt:1},{expireAfterSeconds:0}).catch(error=>{ttl=undefined;throw error;});await ttl;
+  // One-time removal of job data older than the retention window, stored
+  // before expiry existed. Waits at most 10 s so the Worker's request does not
+  // time out; an interrupted run repeats safely on a later cold start.
+  cleanup??=pruneOnce(client.db(process.env.MONGODB_DATABASE||'shortlist')).catch(error=>{cleanup=undefined;console.error(JSON.stringify({event:'job_retention_cleanup_error',name:error?.name??'Error',code:error?.code??null}));});
+  await Promise.race([cleanup,new Promise(resolve=>setTimeout(resolve,10000))]);
+  return collection;
 }
 function authorized(request){
   const configured=process.env.MONGO_STORAGE_SECRET;
@@ -35,7 +43,11 @@ export async function storageRequest(request, getObjects=objects,getCatalog=cata
       if(length>4*1024*1024)return reply({error:'Object exceeds 4 MB'},413);
       const bytes=Buffer.from(await request.arrayBuffer());
       if(bytes.length>4*1024*1024)return reply({error:'Object exceeds 4 MB'},413);
-      await collection.updateOne({_id:id},{$set:{key,data:new Binary(bytes),contentType:request.headers.get('Content-Type')||'application/octet-stream',updatedAt:new Date()},$setOnInsert:{createdAt:new Date()}},{upsert:true});
+      // Job snapshots, feed caches and quarantined records expire; the requested
+      // time is clamped to one hour..seven days and defaults to the retention window.
+      let expiresAt=null;
+      if(key.startsWith('jobs/')){const requested=Date.parse(request.headers.get('X-Expires-At')||''),now=Date.now();expiresAt=new Date(Math.min(now+7*86400000,Math.max(now+3600000,Number.isFinite(requested)?requested:now+retentionMs())));}
+      await collection.updateOne({_id:id},{$set:{key,data:new Binary(bytes),contentType:request.headers.get('Content-Type')||'application/octet-stream',updatedAt:new Date(),...(expiresAt?{expiresAt}:{})},$setOnInsert:{createdAt:new Date()}},{upsert:true});
       if(/^jobs\/snapshots\/(?!manual\/).+-raw\.json$/.test(key)){
         const json=JSON.parse((request.headers.get('Content-Type')==='application/vnd.shortlist.gzip+json'?gunzipSync(bytes):bytes).toString('utf8'));
         if(json._shortlist_catalog)await mirrorCatalog(json._shortlist_catalog,await getCatalog());

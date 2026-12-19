@@ -7,7 +7,7 @@ const mf=new Miniflare(convertV4MiniflareOptions({modules:true,script:readFileSy
  const u=new URL(request.url);calls.push(u.href);let data;
  if(u.hostname==='fixture.wd5.myworkdayjobs.com'){
   if(u.pathname.endsWith('/jobs')){const body=await request.json();data={total:body.searchText==='engineer'?11:0,jobPostings:body.searchText==='engineer'?Array.from({length:body.offset?1:10},(_,i)=>({title:'Backend Engineer',externalPath:'/job/India/Engineer_'+(body.offset+i)})):[]};}
-  else {const id=u.pathname.split('_').at(-1);data={jobPostingInfo:{jobReqId:id,title:'Backend Engineer',jobDescription:description,location:'India',remoteType:'Remote',startDate:'2026-10-28'}};}
+  else {const id=u.pathname.split('_').at(-1);data={jobPostingInfo:{jobReqId:id,title:'Backend Engineer',jobDescription:description,location:'India',remoteType:'Remote',startDate:new Date().toISOString().slice(0,10)}};}
  }else if(u.hostname==='api.smartrecruiters.com'){
   if(u.search){assert.equal(u.searchParams.get('destination'),'PUBLIC');data={totalFound:u.searchParams.get('q')==='engineer'?1:0,content:u.searchParams.get('q')==='engineer'?[{id:'smart-one',name:'Backend Engineer'}]:[]};}
   else data={name:'Backend Engineer',postingUrl:'https://jobs.smartrecruiters.com/fixture/smart-one',location:{country:'India',remote:true},jobAd:{sections:{jobDescription:{title:'Responsibilities',text:description}}}};

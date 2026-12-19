@@ -6,7 +6,7 @@ import type { Env } from './env';
 import { owner, OWNER, discoveryPaused } from './env';
 import { DEFAULTS, experience, location, roleAllowed, plain, safeUrl, match } from './domain';
 import { initialize, settings, now, saveJob, dispatch } from './store';
-import { analyzeTask, sync, expireStale, verifyAvailability, deliverNotifications } from './pipeline';
+import { analyzeTask, sync, expireStale, verifyAvailability, deliverNotifications, pruneJobs } from './pipeline';
 import { resumes, generateResume } from './resumes';
 import { extras } from './extras';
 import { google, pollGmail, syncSheets } from './google';
@@ -137,9 +137,11 @@ app.patch('/api/v1/settings',async c=>{
   const updated=await c.env.DB.prepare('UPDATE settings SET data_json=?,maximum_experience=?,minimum_match_score=?,revision=revision+1,updated_at=? WHERE user_id=? AND revision=? RETURNING revision').bind(JSON.stringify(data),input.maximum_experience,input.minimum_match_score,now(),owner(c.env),input.revision).first();
   if(!updated)return c.json({error:{code:'CONFLICT',message:'Settings changed.'}},409);
   if(c.env.MULTI_USER==='enabled'&&owner(c.env)!==OWNER)return c.json({data:updated});
-  const rows=await c.env.DB.prepare('SELECT normalized_json,is_sample FROM jobs').all<{normalized_json:string;is_sample:number}>();
+  const rows=await c.env.DB.prepare('SELECT id,normalized_json FROM jobs').all<{id:string;normalized_json:string}>();
   // Reclassify immediately; unchanged-content optimization must not keep old settings decisions.
-  for(const row of rows.results) { const j=JSON.parse(row.normalized_json) as NormalizedJob,e=experience(j,input.maximum_experience,data),l=location(j,data);await c.env.DB.prepare('UPDATE jobs SET experience_status=?,experience_min=?,experience_max=?,location_status=?,location_reason=?,role_status=?,decision_settings_revision=? WHERE id IN (SELECT job_id FROM job_source_refs WHERE source_id=? AND external_id=?)').bind(e.classification,e.min_years,e.max_years,l.status,l.reason,roleAllowed(j.title,data)?'ELIGIBLE':'NOT_ELIGIBLE',input.revision+1,j.source,j.external_id).run(); }
+  // Batched by primary key: one D1 round trip per hundred jobs instead of one per job.
+  const updates=rows.results.map(row=>{const j=JSON.parse(row.normalized_json) as NormalizedJob,e=experience(j,input.maximum_experience,data),l=location(j,data);return c.env.DB.prepare('UPDATE jobs SET experience_status=?,experience_min=?,experience_max=?,location_status=?,location_reason=?,role_status=?,decision_settings_revision=? WHERE id=?').bind(e.classification,e.min_years,e.max_years,l.status,l.reason,roleAllowed(j.title,data)?'ELIGIBLE':'NOT_ELIGIBLE',input.revision+1,row.id);});
+  for(let i=0;i<updates.length;i+=100)await c.env.DB.batch(updates.slice(i,i+100));
   c.executionCtx.waitUntil(reanalyze(c.env));return c.json({data:updated});
 });
 async function reanalyze(env:Env) { if(env.MULTI_USER!=='enabled'||owner(env)===OWNER)await refreshPatternMatches(env); }
@@ -186,7 +188,7 @@ async function processTask(env:Env,body:TaskMessage){
   if(body.task_id){const task=await env.DB.prepare('SELECT user_id FROM tasks WHERE id=?').bind(body.task_id).first<{user_id:string}>();if(!task)return;env={...env,USER_ID:task.user_id};}
   if(body.kind==='TAILOR_RESUME'&&body.task_id)return generateResume(env,body.task_id);
   if(body.kind==='SYNC_FEED')return syncFeed(env,body.source_id??'');
-  if(body.kind==='REFRESH_MATCHES')return refreshPatternMatches(env);
+  if(body.kind==='REFRESH_MATCHES')return refreshPatternMatches(env,body.after??'');
   if(body.kind==='SYNC_SOURCE')return sync(env);
   if(body.kind==='GMAIL_SYNC')return pollGmail(env);
   if(body.kind==='SHEETS_SYNC')return syncSheets(env);
@@ -213,8 +215,21 @@ export default {
     ctx.waitUntil((async()=>{
       await initialize(env,'scheduled-owner',env.OWNER_EMAIL??'owner@example.test');
       const t=now();
-      const due=await env.DB.prepare("INSERT INTO work_runtime(id,blocked_until) VALUES('source-sweep',?) ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until WHERE work_runtime.blocked_until<=? RETURNING id").bind(new Date(Date.now()+15*60000).toISOString(),t).first();
-      if(due){await expireStale(env);await queueCoverage(env);await refreshPatternMatches(env);for(const kind of ['SYNC_SOURCE','GMAIL_SYNC','SHEETS_SYNC','NOTIFICATIONS','VERIFY_JOBS'])await env.TASKS.send({kind});}
+      // 14 minutes, not 15: cron start jitter must not skip every other sweep.
+      const due=await env.DB.prepare("INSERT INTO work_runtime(id,blocked_until) VALUES('source-sweep',?) ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until WHERE work_runtime.blocked_until<=? RETURNING id").bind(new Date(Date.now()+14*60000).toISOString(),t).first();
+      if(due){
+        await expireStale(env);await queueCoverage(env);await refreshPatternMatches(env);
+        // Only publish work that can do something: each message is a queue
+        // write, read and delete plus a consumer invocation.
+        const freehire=await env.DB.prepare("SELECT enabled FROM job_sources WHERE id='freehire'").first<{enabled:number}>();
+        const integrations=await env.DB.prepare("SELECT provider FROM integration_state WHERE user_id=? AND encrypted_credentials IS NOT NULL").bind(owner(env)).all<{provider:string}>().catch(()=>({results:[] as {provider:string}[]}));
+        const linked=new Set(integrations.results.map(row=>row.provider));
+        const kinds=[...(freehire?.enabled?['SYNC_SOURCE','VERIFY_JOBS']:[]),...(linked.has('gmail')?['GMAIL_SYNC']:[]),...(linked.has('sheets')?['SHEETS_SYNC']:[]),...(env.TELEGRAM_BOT_TOKEN&&env.TELEGRAM_CHAT_ID?['NOTIFICATIONS']:[])];
+        for(const kind of kinds)await env.TASKS.send({kind});
+      }
+      // Retention cleanup scans the jobs table, so it runs every six hours.
+      const prune=await env.DB.prepare("INSERT INTO work_runtime(id,blocked_until) VALUES('job-prune',?) ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until WHERE work_runtime.blocked_until<=? RETURNING id").bind(new Date(Date.now()+6*3600000).toISOString(),t).first();
+      if(prune)await pruneJobs(env);
       await dispatch(env);await drainWork(env,body=>processTask(env,body));
     })());
   },

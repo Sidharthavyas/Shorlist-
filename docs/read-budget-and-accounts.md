@@ -39,3 +39,25 @@ The Vercel backend now detects `DATABASE_LIMIT`, remembers its reset time in the
 The one-time recovery script rebuilt 4,219 public records from 6,249 existing public snapshots, with 23 records passing the standard discovery gate at recovery time. It did not query D1 or read private resumes/profiles. Future source snapshots carry normalized public metadata; the existing private-storage upload maintains the public catalog within the same HTTP call. Unchanged positive source verifications refresh that snapshot too. MongoDB revision checks prevent an older snapshot overwriting a newer catalog row. No additional hosting account or paid plan was created.
 
 Run `node scripts/test.mjs --compile-only` then `node scripts/recover-job-catalog.mjs` to repeat recovery using the ignored URI file. The recovery script uses DNS-over-HTTPS only for the local Atlas SRV resolution issue, retains hostname/certificate verification and closes its client. Production uses the normal MongoDB driver connection. This is a read-availability safeguard, not a completed migration of profiles, application tracking, resume-task metadata or source ingestion away from D1.
+
+## December 2026: compute and cross-provider transfer reduction
+
+Every private-storage write from the Worker is an HTTPS call into the Vercel `/api/storage` function, so it costs a Worker subrequest, a Vercel invocation and Vercel origin transfer. The ingestion path now avoids most of them:
+
+- Unchanged listings re-seen within 20 hours are skipped entirely (no D1 write, no upload). Older unchanged listings refresh verification; their public-catalog snapshot is re-uploaded at most every two days. `job_source_refs.last_seen_at` now records the last snapshot upload.
+- Feed pages are normalized and title-filtered once, before anything is stored. Only unprocessed relevant listings are cached for a continuation, and a page that fits in one run is never cached. A run handles up to 150 listings or 35 uploads.
+- Matching runs inline in the job's D1 batch instead of one ANALYZE_JOB task, outbox row, queue message, consumer invocation and snapshot upload per job. Match refresh rescans in D1 batches with an ID cursor. The legacy ANALYZE_JOB handler remains for messages already queued and no longer uploads a duplicate snapshot.
+- Quarantine uploads are capped at three per page.
+- The cron runs every 15 minutes instead of 5. It publishes FreeHire, Gmail, Sheets and Telegram tasks only when they are enabled or connected. The durable-work drain checks for pending rows before taking its lease.
+- Settings reclassification uses batched primary-key updates.
+
+### 72-hour freshness window
+
+Listings are worth applying to only while fresh, so job data is kept for `JOB_RETENTION_HOURS` (default 72, bounded 24–168; set the same value on the Worker and on Vercel if you change it).
+
+- Ingestion skips listings whose posting date is older than the window, before any write. FreeHire is only asked for listings inside the window. Himalayas and Jobicy return newest first, so their walks stop at the first page that is entirely old.
+- MongoDB deletes expired data itself through TTL indexes on `expiresAt`, so retention costs no application compute. Job snapshots expire at posting time plus the window. Feed caches and quarantined records expire after a day. Catalog rows expire with the listing. Profile and resume files never get `expiresAt`.
+- Every six hours the cron prunes D1 listings older than the window, with their skills, analysis, matches, decisions, dispositions, notifications and source references. It keeps jobs you applied to, saved, generated a resume for or added manually. Undated listings stay while their source still lists them. Finished legacy ANALYZE_JOB tasks are removed too.
+- `node scripts/prune-mongo.mjs` previews the one-time cleanup of data stored before expiry existed. Add `--apply` to stamp an expiry on it and delete what is already past due.
+
+No migration is required.

@@ -1,10 +1,15 @@
 import type { Env } from './env';
-import { dispatch, now, saveJob, settings } from './store';
+import { now, saveJob, settings, profileFacts, matchStatements, staleJob, type SaveContext } from './store';
+import { deliverNotifications } from './pipeline';
+import type { NormalizedJob } from '../../../contracts/domain';
 import { roleAllowed, MATCH_ENGINE } from './domain';
 import { owner } from './env';
 import { fetchFeed, normalizeFeed, FeedError, type Feed } from './providers';
 
-type Cursor={pageKey?:string;offset:number;upstream:string|null;next?:string|null;};
+type Cursor={pageKey?:string;offset:number;upstream:string|null;next?:string|null;v?:number;};
+// Per invocation: private-storage uploads are external subrequests (the free
+// plan allows 50), and every saved job costs one to three D1 calls.
+const MAX_UPLOADS=35, MAX_JOBS=150;
 export async function syncFeed(env:Env,id:string){
   const row=await env.DB.prepare('SELECT * FROM job_sources WHERE id=? AND enabled=1').bind(id).first<{id:string;name:string;config_json:string}>();
   if(!row)return {state:'DISABLED'};
@@ -16,28 +21,57 @@ export async function syncFeed(env:Env,id:string){
   const cursor:Cursor=lease.cursor?JSON.parse(lease.cursor):{offset:0,upstream:null};
   const counters=lease.cursor?JSON.parse(lease.counters_json):{fetched:0,stored:0,duplicates:0,invalid_records:0,skipped:0,pages:0};
   try{
-    let jobs:unknown[];
-    if(cursor.pageKey){const cached=await env.FILES.get(cursor.pageKey);if(!cached)throw new FeedError('PAGE_CACHE_MISSING');jobs=JSON.parse(await cached.text());}
+    const config=await settings(env),context:SaveContext={};
+    let candidates:{raw:unknown;job:NormalizedJob}[]=[],cached=false;
+    const keep=(raw:unknown)=>{try{const job=normalizeFeed(feed,raw,lease.run_started_at);return job&&!staleJob(env,job)&&roleAllowed(job.title,config.data)?{raw,job}:null;}catch{return null;}};
+    const dayLater=new Date(Date.now()+86400000).toISOString();
+    if(cursor.pageKey){
+      const stored=await env.FILES.get(cursor.pageKey);if(!stored)throw new FeedError('PAGE_CACHE_MISSING');
+      let raws=JSON.parse(await stored.text()) as unknown[];
+      // Version-1 cursors cached the whole page and indexed into it.
+      if(!cursor.v){raws=raws.slice(cursor.offset);cursor.offset=0;}
+      candidates=raws.map(keep).filter(x=>!!x);cached=true;
+    }else{
+      // Filter the whole page once, before anything is stored. Most board
+      // listings are non-engineering or senior roles and never need a write.
+      const page=await fetchFeed(feed,cursor.upstream);cursor.next=page.next;cursor.offset=0;counters.pages++;
+      let invalid=0,valid=0,stale=0;
+      for(let i=0;i<page.jobs.length;i++){
+        counters.fetched++;
+        let job;try{job=normalizeFeed(feed,page.jobs[i],lease.run_started_at);}catch{invalid++;counters.invalid_records++;if(invalid<=3)await env.FILES.put(`jobs/quarantine/${id}/${token}-${i}.json`,JSON.stringify(page.jobs[i]),{expiresAt:dayLater});continue;}
+        if(job)valid++;
+        if(job&&staleJob(env,job)){stale++;counters.skipped++;continue;}
+        if(!job||!roleAllowed(job.title,config.data)){counters.skipped++;continue;}
+        candidates.push({raw:page.jobs[i],job});
+      }
+      if(page.jobs.length>3&&invalid>page.jobs.length/2)throw new FeedError('SOURCE_SCHEMA_DRIFT');
+      // These feeds are newest-first: a page of only old listings means every
+      // later page is older still, so stop walking it.
+      if(valid>0&&stale===valid&&cursor.next){
+        if(feed.provider==='jobicy')cursor.next=null;
+        else if(feed.provider==='himalayas'){const position=cursor.upstream?JSON.parse(cursor.upstream) as {query:number}:{query:0};cursor.next=position.query<2?JSON.stringify({query:position.query+1,page:1}):null;}
+      }
+    }
+    let i=cursor.offset,uploads=0,processed=0,notify=false;
+    for(;i<candidates.length&&uploads<MAX_UPLOADS&&processed<MAX_JOBS;i++){
+      const result=await saveJob(env,candidates[i].job,config,false,candidates[i].raw,context);
+      processed++;counters.stored++;if(result.duplicate)counters.duplicates++;if(result.uploaded)uploads++;if(result.notify)notify=true;
+    }
+    const pageDone=i>=candidates.length,complete=pageDone&&!cursor.next;
+    let next:Cursor;
+    if(pageDone)next={offset:0,upstream:cursor.next??null};
+    else if(cached)next={...cursor,offset:i,v:2};
     else{
-      const page=await fetchFeed(feed,cursor.upstream);jobs=page.jobs;cursor.next=page.next;cursor.offset=0;
-      cursor.pageKey=`jobs/feeds/${id}/${token}.json`;await env.FILES.put(cursor.pageKey,JSON.stringify(jobs));counters.pages++;
+      // Only the unprocessed relevant listings are cached for the continuation.
+      const pageKey=`jobs/feeds/${id}/${token}.json`;
+      await env.FILES.put(pageKey,JSON.stringify(candidates.slice(i).map(x=>x.raw)),{expiresAt:dayLater});
+      next={pageKey,offset:0,upstream:cursor.upstream,next:cursor.next,v:2};
     }
-    const config=await settings(env),end=Math.min(cursor.offset+25,jobs.length);let invalid=0;
-    for(let i=cursor.offset;i<end;i++){
-      counters.fetched++;
-      let job;try{job=normalizeFeed(feed,jobs[i],lease.run_started_at);}catch{invalid++;counters.invalid_records++;await env.FILES.put(`jobs/quarantine/${id}/${token}-${i}.json`,JSON.stringify(jobs[i]));continue;}
-      if(!job||!roleAllowed(job.title,config.data)){counters.skipped++;continue;}
-      const result=await saveJob(env,job,config,false,jobs[i]);counters.stored++;if(result.duplicate)counters.duplicates++;
-    }
-    if(end-cursor.offset>3&&invalid>(end-cursor.offset)/2)throw new FeedError('SOURCE_SCHEMA_DRIFT');
-    cursor.offset=end;
-    const pageDone=cursor.offset>=jobs.length,complete=pageDone&&!cursor.next;
-    const next:Cursor=pageDone?{offset:0,upstream:cursor.next??null}:cursor;
     // Himalayas asks for a daily feed walk; spread page requests across the queue.
     const continuationDelay=feed.provider==='himalayas'&&pageDone?2:0;
     await env.DB.prepare('UPDATE source_sync_state SET cursor=?,last_completed_at=CASE WHEN ? THEN ? ELSE last_completed_at END,run_started_at=CASE WHEN ? THEN NULL ELSE run_started_at END,lease_token=NULL,lease_until=NULL,next_retry_at=NULL,last_error_code=NULL,counters_json=? WHERE source_id=? AND lease_token=?').bind(complete?null:JSON.stringify(next),complete?1:0,now(),complete?1:0,JSON.stringify(counters),id,token).run();
+    if(notify)await deliverNotifications(env);
     // Queue publication before cache deletion makes the committed cursor recoverable.
-    await dispatch(env);
     if(!complete)await env.TASKS.send({kind:'SYNC_FEED',source_id:id},{delaySeconds:continuationDelay});
     if(pageDone&&cursor.pageKey)await env.FILES.delete(cursor.pageKey);
     return {state:complete?'COMPLETE':'RESUMABLE',...counters};
@@ -55,11 +89,21 @@ export async function queueCoverage(env:Env){
   for(const row of rows.results)await env.TASKS.send({kind:'SYNC_FEED',source_id:row.source_id});
   return rows.results.map(r=>r.source_id);
 }
-export async function refreshPatternMatches(env:Env){
-  const config=await settings(env),profile=await env.DB.prepare('SELECT revision FROM profiles WHERE user_id=?').bind(owner(env)).first<{revision:number}>();
-  const rows=await env.DB.prepare("SELECT j.id,j.revision FROM jobs j LEFT JOIN job_matches m ON m.job_id=j.id AND m.user_id=? WHERE j.availability='OPEN' AND j.role_status='ELIGIBLE' AND j.experience_status='ELIGIBLE' AND j.location_status='COMPATIBLE' AND (m.engine_version IS NULL OR m.engine_version<>? OR m.profile_revision<>? OR m.job_revision<>j.revision OR m.settings_revision<>?) LIMIT 50").bind(owner(env),MATCH_ENGINE,profile?.revision??1,config.revision).all<{id:string;revision:number}>();
-  for(const row of rows.results){const id=crypto.randomUUID(),key=`match:${MATCH_ENGINE}:${row.id}:${row.revision}:${profile?.revision??1}:${config.revision}`,payload={kind:'ANALYZE_JOB',task_id:id,entity_id:row.id,entity_revision:row.revision,settings_revision:config.revision};await env.DB.batch([env.DB.prepare("INSERT OR IGNORE INTO tasks(id,user_id,kind,entity_id,entity_revision,idempotency_key,state,created_at,updated_at,settings_revision) VALUES(?,?,'ANALYZE_JOB',?,?,?,'PENDING',?,?,?)").bind(id,owner(env),row.id,row.revision,key,now(),now(),config.revision),env.DB.prepare('INSERT OR IGNORE INTO outbox(id,task_id,payload_json,available_at) SELECT ?,id,?,? FROM tasks WHERE id=?').bind(id,JSON.stringify(payload),now(),id)]);}
-  await dispatch(env);
-  if(rows.results.length===50)await env.TASKS.send({kind:'REFRESH_MATCHES'},{delaySeconds:10});
-  return rows.results.length;
+// Rescoring is computed in place, in D1 batches, walking job IDs with a cursor
+// so jobs that no longer score cannot make the walk loop.
+export async function refreshPatternMatches(env:Env,after=''){
+  const config=await settings(env),profile=await profileFacts(env);
+  let cursor=after,total=0,notify=false;
+  for(let page=0;page<4;page++){
+    const rows=await env.DB.prepare("SELECT j.id,j.revision,j.normalized_json,j.is_sample FROM jobs j LEFT JOIN job_matches m ON m.job_id=j.id AND m.user_id=? WHERE j.id>? AND j.availability='OPEN' AND j.role_status='ELIGIBLE' AND j.experience_status='ELIGIBLE' AND j.location_status='COMPATIBLE' AND (m.engine_version IS NULL OR m.engine_version<>? OR m.profile_revision<>? OR m.job_revision<>j.revision OR m.settings_revision<>?) ORDER BY j.id LIMIT 100").bind(owner(env),cursor,MATCH_ENGINE,profile.revision,config.revision).all<{id:string;revision:number;normalized_json:string;is_sample:number}>();
+    const statements:D1PreparedStatement[]=[];
+    for(const row of rows.results){const scored=matchStatements(env,JSON.parse(row.normalized_json) as NormalizedJob,row.id,row.revision,config,profile,!!row.is_sample);statements.push(...scored.statements);if(scored.notify)notify=true;}
+    if(statements.length)await env.DB.batch(statements);
+    total+=rows.results.length;
+    if(rows.results.length<100){if(notify)await deliverNotifications(env);return total;}
+    cursor=rows.results.at(-1)!.id;
+  }
+  if(notify)await deliverNotifications(env);
+  await env.TASKS.send({kind:'REFRESH_MATCHES',after:cursor},{delaySeconds:10});
+  return total;
 }

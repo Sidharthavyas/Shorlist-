@@ -1,7 +1,7 @@
 import type { Env } from './env';
 import { owner, OWNER } from './env';
 import { fetchPage, normalize, UpstreamError } from './source';
-import { dispatch, now, saveJob, settings } from './store';
+import { now, saveJob, settings, staleJob, retentionMs, type SaveContext } from './store';
 import { match, MATCH_ENGINE } from './domain';
 import type { NormalizedJob } from '../../../contracts/domain';
 import { ZodError } from 'zod';
@@ -12,9 +12,10 @@ export async function sync(env:Env) {
   const lease=await env.DB.prepare("UPDATE source_sync_state SET lease_token=?,lease_until=? WHERE source_id='freehire' AND (lease_until IS NULL OR lease_until<?) AND (next_retry_at IS NULL OR next_retry_at<=?) RETURNING *").bind(token,new Date(Date.now()+180000).toISOString(),t,t).first<{cursor:string|null;window_start:string|null;last_completed_at:string|null;run_started_at:string|null;counters_json:string}>();
   if (!lease) return {state:'BUSY_OR_BACKOFF'};
   let offset=Number(lease.cursor)||0, fetched=0, duplicates=0, invalid=lease.cursor?(JSON.parse(lease.counters_json||'{}').invalid_records ?? 0):0;
-  const config=await settings(env);
+  const config=await settings(env),context:SaveContext={};let notify=false;
   const windowStart=lease.window_start ?? lease.last_completed_at ?? new Date(Date.now()-86400000).toISOString();
-  const days=Math.min(30,Math.max(1,Math.ceil((Date.parse(lease.run_started_at ?? t)-Date.parse(windowStart))/86400000)+1));
+  // Only ask for listings inside the freshness window, even after downtime.
+  const days=Math.min(Math.ceil(retentionMs(env)/86400000),Math.max(1,Math.ceil((Date.parse(lease.run_started_at ?? t)-Date.parse(windowStart))/86400000)+1));
   await env.DB.prepare("UPDATE source_sync_state SET window_start=?,run_started_at=COALESCE(run_started_at,?),last_error_code=NULL WHERE source_id='freehire' AND lease_token=?").bind(windowStart,t,token).run();
   try {
     let complete=false,backoff:string|null=null;
@@ -28,11 +29,13 @@ export async function sync(env:Env) {
         try{job=normalize(raw,t);}catch(error){
           if(!(error instanceof ZodError))throw error;
           pageInvalid++;invalid++;
-          await env.FILES.put(`jobs/snapshots/freehire/quarantine/${token}-${offset}-${pageInvalid}.json`,JSON.stringify({raw,validation:error.issues}),{httpMetadata:{contentType:'application/json'}});
+          // A drifting schema must not turn into one private-storage upload per record.
+          if(pageInvalid<=3)await env.FILES.put(`jobs/snapshots/freehire/quarantine/${token}-${offset}-${pageInvalid}.json`,JSON.stringify({raw,validation:error.issues}),{httpMetadata:{contentType:'application/json'}});
           continue;
         }
-        const saved=await saveJob(env,job,config,false,raw);
-        fetched++; if(saved.duplicate) duplicates++;
+        if(staleJob(env,job)){fetched++;continue;}
+        const saved=await saveJob(env,job,config,false,raw,context);
+        fetched++; if(saved.duplicate) duplicates++; if(saved.notify) notify=true;
       }
       if(result.data.length&&pageInvalid>result.data.length/2)throw new Error('SOURCE_SCHEMA_DRIFT');
       offset+=result.data.length;
@@ -42,7 +45,7 @@ export async function sync(env:Env) {
     }
     await env.DB.prepare("UPDATE source_sync_state SET cursor=?,last_completed_at=CASE WHEN ? THEN ? ELSE last_completed_at END,window_start=CASE WHEN ? THEN NULL ELSE window_start END,run_started_at=CASE WHEN ? THEN NULL ELSE run_started_at END,lease_token=NULL,lease_until=NULL,next_retry_at=NULL,last_error_code=NULL WHERE source_id='freehire' AND lease_token=?").bind(complete?null:String(offset),complete?1:0,lease.run_started_at ?? t,complete?1:0,complete?1:0,token).run();
     if(backoff)await env.DB.prepare("UPDATE source_sync_state SET next_retry_at=? WHERE source_id='freehire'").bind(backoff).run();
-    await dispatch(env);
+    if(notify)await deliverNotifications(env);
     if(!complete&&!backoff)await env.TASKS.send({kind:'SYNC_SOURCE'});
     console.log(JSON.stringify({event:'source_sync',fetched,duplicates,complete}));
     return {state:complete?'COMPLETE':'RESUMABLE',fetched,duplicates};
@@ -71,7 +74,8 @@ export async function analyzeTask(env:Env, input: {task_id:string;entity_id:stri
     if(score) statements.push(env.DB.prepare('INSERT INTO job_matches(user_id,job_id,score,breakdown_json,analysis_json,profile_revision,settings_revision,job_revision,engine_version,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,job_id) DO UPDATE SET score=excluded.score,breakdown_json=excluded.breakdown_json,analysis_json=excluded.analysis_json,profile_revision=excluded.profile_revision,settings_revision=excluded.settings_revision,job_revision=excluded.job_revision,engine_version=excluded.engine_version,created_at=excluded.created_at').bind(owner(env),input.entity_id,score.score,JSON.stringify(score.breakdown),JSON.stringify(score),profile?.revision ?? 1,config.revision,row.revision,MATCH_ENGINE,now()));
     statements.push(env.DB.prepare("UPDATE tasks SET state='READY',updated_at=?,lease_until=NULL WHERE id=? AND lease_token=?").bind(now(),input.task_id,token),env.DB.prepare('UPDATE outbox SET completed_at=? WHERE task_id=?').bind(now(),input.task_id));
     if(score && score.score>=config.data.minimum_match_score && !row.is_sample && config.data.notifications_enabled) statements.push(env.DB.prepare("INSERT OR IGNORE INTO notifications(id,user_id,job_id,channel,event_key,state,created_at) VALUES(?,?,?,'TELEGRAM',?,'PENDING',?)").bind(crypto.randomUUID(),owner(env),input.entity_id,`new:${input.entity_id}`,now()));
-    await env.FILES.put(`jobs/snapshots/${job.source}/${input.entity_id}-${row.revision}.json`,JSON.stringify(job),{httpMetadata:{contentType:'application/json'}});
+    // The raw source snapshot already carries this normalized job; a second
+    // per-analysis upload only cost a cross-provider request per job.
     await env.DB.batch(statements);
     if(score && score.score>=config.data.minimum_match_score && !row.is_sample && config.data.notifications_enabled) await deliverNotifications(env);
   } catch(error) {
@@ -110,12 +114,45 @@ export async function expireStale(env:Env) {
 }
 export async function verifyAvailability(env:Env) {
   const rows=await env.DB.prepare("SELECT j.id,r.public_slug FROM jobs j JOIN job_source_refs r ON r.job_id=j.id WHERE r.source_id='freehire' AND j.is_sample=0 AND j.availability IN ('OPEN','UNKNOWN') AND (j.last_verified_at IS NULL OR j.last_verified_at<?) ORDER BY j.last_verified_at LIMIT 3").bind(new Date(Date.now()-86400000).toISOString()).all<{id:string;public_slug:string}>();
-  const config=await settings(env);
+  if(!rows.results.length)return;
+  const config=await settings(env),context:SaveContext={};
   for(const row of rows.results){
     const response=await fetch(`https://freehire.me/api/v1/jobs/${encodeURIComponent(row.public_slug)}`,{headers:env.FREEHIRE_API_KEY?{Authorization:`Bearer ${env.FREEHIRE_API_KEY}`}:{},signal:AbortSignal.timeout(12000)});
     if(response.status===404){await env.DB.prepare("UPDATE jobs SET availability='UNKNOWN',last_verified_at=? WHERE id=?").bind(now(),row.id).run();continue;}
     if(response.status===429)break;if(!response.ok)continue;
-    const result=await response.json() as {data:unknown};await saveJob(env,normalize(result.data),config,false,result.data);
+    const result=await response.json() as {data:unknown};const job=normalize(result.data);if(staleJob(env,job))continue;await saveJob(env,job,config,false,result.data,context);
   }
 }
 
+// Removes listings older than the freshness window, with their dependent rows.
+// Jobs that were applied to, saved, used for a resume or added manually stay.
+// Undated listings are kept while their source still lists them.
+let decisionsTable:Promise<boolean>|undefined;
+export async function pruneJobs(env:Env){
+  const cutoff=new Date(Date.now()-retentionMs(env)).toISOString();
+  decisionsTable??=env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='job_decisions'").first().then(row=>!!row);
+  const decisions=await decisionsTable;let removed=0;
+  for(let round=0;round<10;round++){
+    const rows=await env.DB.prepare("SELECT j.id FROM jobs j WHERE j.is_sample=0 AND COALESCE(julianday(j.posted_at),julianday(j.last_seen_at))<julianday(?) AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM resumes r WHERE r.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM job_dispositions d WHERE d.job_id=j.id AND d.status='SAVED') AND NOT EXISTS(SELECT 1 FROM job_source_refs s WHERE s.job_id=j.id AND s.source_id='manual') LIMIT 90").bind(cutoff).all<{id:string}>();
+    if(!rows.results.length)break;
+    const ids=rows.results.map(row=>row.id),list=ids.map(()=>'?').join(',');
+    const remove=(sql:string)=>env.DB.prepare(sql.replace('$',list)).bind(...ids);
+    // D1 enforces foreign keys: children first, the job row last, atomically.
+    await env.DB.batch([
+      remove('DELETE FROM job_skills WHERE job_id IN ($)'),remove('DELETE FROM job_experience_analysis WHERE job_id IN ($)'),
+      remove('DELETE FROM job_matches WHERE job_id IN ($)'),...(decisions?[remove('DELETE FROM job_decisions WHERE job_id IN ($)')]:[]),
+      remove('DELETE FROM job_dispositions WHERE job_id IN ($)'),remove('DELETE FROM notifications WHERE job_id IN ($)'),
+      remove('DELETE FROM duplicate_candidates WHERE job_id IN ($)'),remove('DELETE FROM duplicate_candidates WHERE candidate_job_id IN ($)'),
+      remove('DELETE FROM job_source_refs WHERE job_id IN ($)'),remove('DELETE FROM jobs WHERE id IN ($)')
+    ]);
+    removed+=ids.length;if(ids.length<90)break;
+  }
+  // Finished per-job analysis tasks from the old queue path are history only.
+  const old=new Date(Date.now()-retentionMs(env)).toISOString();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM outbox WHERE task_id IN (SELECT id FROM tasks WHERE state IN ('READY','STALE') AND kind='ANALYZE_JOB' AND created_at<? LIMIT 500)").bind(old),
+    env.DB.prepare("DELETE FROM tasks WHERE id IN (SELECT t.id FROM tasks t WHERE t.state IN ('READY','STALE') AND t.kind='ANALYZE_JOB' AND t.created_at<? AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.task_id=t.id) LIMIT 500)").bind(old)
+  ]);
+  console.log(JSON.stringify({event:'job_prune',removed}));
+  return removed;
+}
