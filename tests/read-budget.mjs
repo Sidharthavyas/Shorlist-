@@ -20,3 +20,13 @@ const oldCleanup=db.prepare('EXPLAIN QUERY PLAN UPDATE outbox SET dispatch_token
 const boundedCleanup=db.prepare('EXPLAIN QUERY PLAN UPDATE outbox SET dispatch_token=NULL,dispatch_until=NULL WHERE id=? AND dispatch_token=?').all('claimed-id','unused').map(r=>r.detail).join(' ');
 assert.match(oldCleanup,/SCAN outbox/);assert.match(boundedCleanup,/SEARCH outbox USING INDEX sqlite_autoindex_outbox_1/);
 console.log('PASS lease cleanup uses a primary-key lookup instead of scanning completed task history');
+{
+ const {readdirSync}=await import('node:fs');const full=new DatabaseSync(':memory:');
+ for(const f of readdirSync('migrations').sort())full.exec(readFileSync('migrations/'+f,'utf8'));
+ const source=readFileSync('apps/worker/src/pipeline.ts','utf8');
+ const select=source.match(/"(SELECT j\.id FROM jobs j WHERE j\.is_sample=0 AND \(j\.posted_at<\?1[^"]+)"/)[1]+'90';
+ const deletes=[...source.matchAll(/remove\('(DELETE FROM \w+ WHERE \w+ IN \(\$\))'\)/g)].map(m=>m[1].replace('$','?,?'));
+ assert.ok(deletes.length>=9);
+ for(const sql of [select,...deletes]){const plan=full.prepare('EXPLAIN QUERY PLAN '+sql).all(...Array(new Set(sql.match(/\?\d*/g)).size).fill('x')).map(r=>r.detail).join(' ');assert.doesNotMatch(plan,/\bSCAN\b/,sql+' => '+plan);}
+ console.log('PASS retention prune finds and deletes old jobs through indexes, never full-table scans');
+}

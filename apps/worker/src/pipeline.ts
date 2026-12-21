@@ -127,13 +127,22 @@ export async function verifyAvailability(env:Env) {
 // Removes listings older than the freshness window, with their dependent rows.
 // Jobs that were applied to, saved, used for a resume or added manually stay.
 // Undated listings are kept while their source still lists them.
-let decisionsTable:Promise<boolean>|undefined;
+// Every lookup and delete here is indexed (see PRUNE_INDEXES); without them a
+// prune scanned the jobs table and several child tables per candidate.
+export const PRUNE_BATCH=90, PRUNE_ROUNDS=4;
+const PRUNE_INDEXES=['CREATE INDEX IF NOT EXISTS jobs_age ON jobs(posted_at,last_seen_at)','CREATE INDEX IF NOT EXISTS job_matches_job ON job_matches(job_id)','CREATE INDEX IF NOT EXISTS job_dispositions_job ON job_dispositions(job_id,status)','CREATE INDEX IF NOT EXISTS notifications_job ON notifications(job_id)','CREATE INDEX IF NOT EXISTS resumes_job ON resumes(job_id)','CREATE INDEX IF NOT EXISTS applications_job ON applications(job_id)','CREATE INDEX IF NOT EXISTS duplicate_candidates_candidate ON duplicate_candidates(candidate_job_id)'];
+let decisionsTable:Promise<boolean>|undefined,pruneIndexes:Promise<unknown>|undefined;
 export async function pruneJobs(env:Env){
   const cutoff=new Date(Date.now()-retentionMs(env)).toISOString();
   decisionsTable??=env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='job_decisions'").first().then(row=>!!row);
-  const decisions=await decisionsTable;let removed=0;
-  for(let round=0;round<10;round++){
-    const rows=await env.DB.prepare("SELECT j.id FROM jobs j WHERE j.is_sample=0 AND COALESCE(julianday(j.posted_at),julianday(j.last_seen_at))<julianday(?) AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM resumes r WHERE r.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM job_dispositions d WHERE d.job_id=j.id AND d.status='SAVED') AND NOT EXISTS(SELECT 1 FROM job_source_refs s WHERE s.job_id=j.id AND s.source_id='manual') LIMIT 90").bind(cutoff).all<{id:string}>();
+  const decisions=await decisionsTable;
+  pruneIndexes??=env.DB.batch([...PRUNE_INDEXES,...(decisions?['CREATE INDEX IF NOT EXISTS job_decisions_job ON job_decisions(job_id)']:[])].map(sql=>env.DB.prepare(sql))).catch(error=>{pruneIndexes=undefined;throw error;});
+  await pruneIndexes;
+  let removed=0;
+  // Rounds are capped: each deleted job writes about ten rows, and the free
+  // plan allows 100,000 written rows a day. A backlog drains over several runs.
+  for(let round=0;round<PRUNE_ROUNDS;round++){
+    const rows=await env.DB.prepare("SELECT j.id FROM jobs j WHERE j.is_sample=0 AND (j.posted_at<?1 OR (j.posted_at IS NULL AND j.last_seen_at<?1)) AND NOT EXISTS(SELECT 1 FROM applications a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM resumes r WHERE r.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM job_dispositions d WHERE d.job_id=j.id AND d.status='SAVED') AND NOT EXISTS(SELECT 1 FROM job_source_refs s WHERE s.job_id=j.id AND s.source_id='manual') LIMIT "+PRUNE_BATCH).bind(cutoff).all<{id:string}>();
     if(!rows.results.length)break;
     const ids=rows.results.map(row=>row.id),list=ids.map(()=>'?').join(',');
     const remove=(sql:string)=>env.DB.prepare(sql.replace('$',list)).bind(...ids);
@@ -145,7 +154,7 @@ export async function pruneJobs(env:Env){
       remove('DELETE FROM duplicate_candidates WHERE job_id IN ($)'),remove('DELETE FROM duplicate_candidates WHERE candidate_job_id IN ($)'),
       remove('DELETE FROM job_source_refs WHERE job_id IN ($)'),remove('DELETE FROM jobs WHERE id IN ($)')
     ]);
-    removed+=ids.length;if(ids.length<90)break;
+    removed+=ids.length;if(ids.length<PRUNE_BATCH)break;
   }
   // Finished per-job analysis tasks from the old queue path are history only.
   const old=new Date(Date.now()-retentionMs(env)).toISOString();

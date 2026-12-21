@@ -6,7 +6,7 @@ import type { Env } from './env';
 import { owner, OWNER, discoveryPaused } from './env';
 import { DEFAULTS, experience, location, roleAllowed, plain, safeUrl, match } from './domain';
 import { initialize, settings, now, saveJob, dispatch } from './store';
-import { analyzeTask, sync, expireStale, verifyAvailability, deliverNotifications, pruneJobs } from './pipeline';
+import { analyzeTask, sync, expireStale, verifyAvailability, deliverNotifications, pruneJobs, PRUNE_BATCH, PRUNE_ROUNDS } from './pipeline';
 import { resumes, generateResume } from './resumes';
 import { extras } from './extras';
 import { google, pollGmail, syncSheets } from './google';
@@ -227,9 +227,10 @@ export default {
         const kinds=[...(freehire?.enabled?['SYNC_SOURCE','VERIFY_JOBS']:[]),...(linked.has('gmail')?['GMAIL_SYNC']:[]),...(linked.has('sheets')?['SHEETS_SYNC']:[]),...(env.TELEGRAM_BOT_TOKEN&&env.TELEGRAM_CHAT_ID?['NOTIFICATIONS']:[])];
         for(const kind of kinds)await env.TASKS.send({kind});
       }
-      // Retention cleanup scans the jobs table, so it runs every six hours.
+      // Retention cleanup runs every six hours, or every two while a backlog
+      // remains (each run deletes a bounded number of jobs).
       const prune=await env.DB.prepare("INSERT INTO work_runtime(id,blocked_until) VALUES('job-prune',?) ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until WHERE work_runtime.blocked_until<=? RETURNING id").bind(new Date(Date.now()+6*3600000).toISOString(),t).first();
-      if(prune)await pruneJobs(env);
+      if(prune&&await pruneJobs(env)>=PRUNE_BATCH*PRUNE_ROUNDS)await env.DB.prepare("UPDATE work_runtime SET blocked_until=? WHERE id='job-prune'").bind(new Date(Date.now()+2*3600000).toISOString()).run();
       await dispatch(env);await drainWork(env,body=>processTask(env,body));
     })());
   },
