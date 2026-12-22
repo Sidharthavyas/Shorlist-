@@ -55,7 +55,8 @@ Every private-storage write from the Worker is an HTTPS call into the Vercel `/a
 
 Listings are worth applying to only while fresh, so job data is kept for `JOB_RETENTION_HOURS` (default 72, bounded 24–168; set the same value on the Worker and on Vercel if you change it).
 
-- Ingestion skips listings whose posting date is older than the window, before any write. FreeHire is only asked for listings inside the window. Himalayas and Jobicy return newest first, so their walks stop at the first page that is entirely old.
+- Ingestion skips listings whose posting date is older than the window, before any write. FreeHire is only asked for listings inside the window. Himalayas and Jobicy return newest first, so their walks stop at the first page that is entirely old, or entirely older than the previous completed walk minus a 24-hour overlap. Himalayas can therefore run every three hours cheaply. Changing the owner's filters makes the next Himalayas walk cover the full window again.
+- Accounts other than the owner get decisions for the newest eligible jobs first while their backlog is processed.
 - MongoDB deletes expired data itself through TTL indexes on `expiresAt`, so retention costs no application compute. Job snapshots expire at posting time plus the window. Feed caches and quarantined records expire after a day. Catalog rows expire with the listing. Profile and resume files never get `expiresAt`.
 - Every six hours the cron prunes D1 listings older than the window, with their skills, analysis, matches, decisions, dispositions, notifications and source references. It keeps jobs you applied to, saved, generated a resume for or added manually. Undated listings stay while their source still lists them. Finished legacy ANALYZE_JOB tasks are removed too.
 - `node scripts/prune-mongo.mjs` previews the one-time cleanup of data stored before expiry existed. Add `--apply` to stamp an expiry on it and delete what is already past due.

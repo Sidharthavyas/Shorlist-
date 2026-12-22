@@ -28,5 +28,8 @@ console.log('PASS lease cleanup uses a primary-key lookup instead of scanning co
  const deletes=[...source.matchAll(/remove\('(DELETE FROM \w+ WHERE \w+ IN \(\$\))'\)/g)].map(m=>m[1].replace('$','?,?'));
  assert.ok(deletes.length>=9);
  for(const sql of [select,...deletes]){const plan=full.prepare('EXPLAIN QUERY PLAN '+sql).all(...Array(new Set(sql.match(/\?\d*/g)).size).fill('x')).map(r=>r.detail).join(' ');assert.doesNotMatch(plan,/\bSCAN\b/,sql+' => '+plan);}
+ const newest=readFileSync('apps/worker/src/personalization.ts','utf8').match(/"(SELECT id,revision,normalized_json,updated_at FROM \(SELECT[^"]+)"/)[1];
+ const newestPlan=full.prepare('EXPLAIN QUERY PLAN '+newest).all('a',1,1).map(r=>r.detail).join(' ');assert.match(newestPlan,/USING INDEX jobs_discovery/);assert.doesNotMatch(newestPlan,/SCAN (?:jobs|r|d)\b/,newestPlan);
+ console.log('PASS newest-first personalization reads a bounded indexed slice');
  console.log('PASS retention prune finds and deletes old jobs through indexes, never full-table scans');
 }

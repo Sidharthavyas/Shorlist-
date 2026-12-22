@@ -3,7 +3,7 @@ import {owner,OWNER} from './env';
 import {settings,now} from './store';
 import {experience,location,roleAllowed,match,MATCH_ENGINE} from './domain';
 import type {NormalizedJob} from '../../../contracts/domain';
-// A page performs at most twenty new decisions. The indexed cursor avoids
+// A page performs at most forty new decisions. The indexed cursor avoids
 // rescanning the whole catalog on every page read, or fanning out queue work.
 export async function personalize(env:Env){
  if(env.MULTI_USER!=='enabled'||owner(env)===OWNER)return {more:false};
@@ -13,7 +13,10 @@ export async function personalize(env:Env){
  const current=state?.settings_revision===config.revision&&state?.profile_revision===p.revision;
  const time=current?state!.cursor_time:'',cursor=current?state!.cursor_id:'';
  const rows=await env.DB.prepare("SELECT id,revision,normalized_json,updated_at FROM jobs WHERE (updated_at,id)>(?,?) AND NOT EXISTS(SELECT 1 FROM job_source_refs r WHERE r.job_id=jobs.id AND r.source_id='manual') ORDER BY updated_at,id LIMIT 20").bind(time,cursor).all<{id:string;revision:number;normalized_json:string;updated_at:string}>();
- const priority=current?[]:(await env.DB.prepare("SELECT id,revision,normalized_json,updated_at FROM jobs WHERE is_sample=0 AND availability='OPEN' AND role_status='ELIGIBLE' AND experience_status='ELIGIBLE' AND location_status='COMPATIBLE' AND NOT EXISTS(SELECT 1 FROM job_source_refs r WHERE r.job_id=jobs.id AND r.source_id='manual') ORDER BY first_seen_at DESC,id LIMIT 20").all<{id:string;revision:number;normalized_json:string;updated_at:string}>()).results;
+ // The cursor walks oldest first, so while a backlog remains the newest eligible
+ // jobs without a current decision go ahead of it. Bounded to the sixty newest,
+ // and skipped once the walk has caught up.
+ const priority=current&&rows.results.length<20?[]:(await env.DB.prepare("SELECT id,revision,normalized_json,updated_at FROM (SELECT id,revision,normalized_json,updated_at,first_seen_at FROM jobs WHERE is_sample=0 AND availability='OPEN' AND role_status='ELIGIBLE' AND experience_status='ELIGIBLE' AND location_status='COMPATIBLE' AND NOT EXISTS(SELECT 1 FROM job_source_refs r WHERE r.job_id=jobs.id AND r.source_id='manual') ORDER BY first_seen_at DESC,id LIMIT 60) n WHERE NOT EXISTS(SELECT 1 FROM job_decisions d WHERE d.user_id=? AND d.job_id=n.id AND d.job_revision=n.revision AND d.settings_revision=? AND d.profile_revision=?) ORDER BY first_seen_at DESC,id LIMIT 20").bind(id,config.revision,p.revision).all<{id:string;revision:number;normalized_json:string;updated_at:string}>()).results;
  const statements:D1PreparedStatement[]=[];
  for(const row of new Map([...priority,...rows.results].map(row=>[row.id,row])).values()){const job=JSON.parse(row.normalized_json) as NormalizedJob,e=experience(job,config.data.maximum_experience,config.data),l=location(job,config.data),role=roleAllowed(job.title,config.data);
   statements.push(env.DB.prepare('INSERT INTO job_decisions VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,job_id) DO UPDATE SET job_revision=excluded.job_revision,settings_revision=excluded.settings_revision,profile_revision=excluded.profile_revision,experience_status=excluded.experience_status,location_status=excluded.location_status,role_status=excluded.role_status').bind(id,row.id,row.revision,config.revision,p.revision,e.classification,l.status,role?'ELIGIBLE':'NOT_ELIGIBLE'));

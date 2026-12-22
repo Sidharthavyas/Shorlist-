@@ -1,7 +1,9 @@
 import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
 import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
-const calls=[];
+const calls=[];let dated=false;
+const ago=hours=>Math.floor((Date.now()-hours*3600000)/1000);
+const himalayas=(n,hours)=>({guid:'https://himalayas.app/companies/fixture/jobs/'+n,title:'Backend Engineer',companyName:'Fixture',description,applicationLink:application(n),locationRestrictions:['India'],timezoneRestrictions:[5.5],...(hours===undefined?{}:{pubDate:ago(hours)})});
 const description='0-2 years of professional experience. Build Python FastAPI backend services.';
 const application=n=>`https://careers.example.test/jobs/coverage-${n}`;
 const jobicy=n=>({id:n,jobTitle:'Backend Engineer',companyName:'Fixture',jobDescription:description,jobGeo:'India',url:application(n),jobType:['Full-Time']});
@@ -9,6 +11,7 @@ const mf=new Miniflare(convertV4MiniflareOptions({modules:true,script:readFileSy
  const url=new URL(request.url);calls.push(url.href);let data;
  if(url.hostname==='jobicy.com')data={jobs:url.searchParams.has('cursor')?[jobicy(1)]:Array.from({length:30},(_,i)=>jobicy(i+1)),nextCursor:url.searchParams.has('cursor')?null:'opaque-page-2'};
  else if(url.hostname==='remotive.com')return new Response('Rate limited',{status:429,headers:{'Retry-After':'3600'}});
+ else if(url.hostname==='himalayas.app'&&dated)data={jobs:[himalayas(900+Number(url.searchParams.get('page')),[1,40,60][url.searchParams.get('page')-1]??70)]};
  else if(url.hostname==='himalayas.app')data={jobs:url.searchParams.get('page')==='1'?[{guid:'https://himalayas.app/companies/fixture/jobs/1',title:'Backend Engineer',companyName:'Fixture',description,applicationLink:application(101),locationRestrictions:['India'],timezoneRestrictions:[5.5]}]:[]};
  else if(url.hostname==='boards-api.greenhouse.io')data={jobs:Array.from({length:40},(_,i)=>({id:i+1,title:'Backend Engineer',content:description,absolute_url:i===0?application(1):application(200+i),location:{name:'Remote India'}}))};
  else if(url.hostname==='api.ashbyhq.com')data={jobs:[{id:'a1',title:'Backend Engineer',descriptionPlain:description,location:'Remote, Global',isRemote:true,isListed:true,jobUrl:'https://jobs.ashbyhq.com/fixture/a1',applyUrl:application(300)},{isListed:false}]};
@@ -32,7 +35,7 @@ try{
  assert.equal(calls.filter(x=>x.includes('boards-api.greenhouse.io')).length,1);assert.equal(JSON.parse(states.find(s=>s.id==='greenhouse:stripe').counters_json).fetched,40);pass('Large company feeds resume from R2 page cache without refetching or truncating');
  assert.equal(calls.filter(x=>x.includes('jobicy.com')).length,2);assert.equal(JSON.parse(states.find(s=>s.id==='jobicy').counters_json).duplicates,1);pass('Opaque pagination resumes and duplicate source records remain idempotent');
  assert.ok(calls.some(x=>x.includes('skip=100')));assert.equal(JSON.parse(states.find(s=>s.id==='lever:palantir').counters_json).fetched,101);pass('Lever pagination reads beyond the first 100 postings');
- assert.equal(calls.filter(x=>x.includes('himalayas.app')).length,6);pass('Himalayas searches all engineer/developer/SDE queries through their empty terminal pages');
+ assert.equal(calls.filter(x=>x.includes('himalayas.app')).length,8);pass('Himalayas searches all engineer/developer/SDE/full stack queries through their empty terminal pages');
  const refs=await db.prepare('SELECT COUNT(*) n FROM job_source_refs').first(),jobs=await db.prepare('SELECT COUNT(*) n FROM jobs').first();assert.ok(refs.n>jobs.n);pass('Identical specific application URLs merge across sources');
  let result;for(let i=0;i<100;i++){result=await request('/jobs?source=jobicy&sort=match');if(result.data.length===30)break;await new Promise(r=>setTimeout(r,100));}
  assert.equal(result.data.length,30);assert.ok(result.data.every(j=>JSON.parse(j.analysis_json).engine_version==='patterns-2'));assert.ok(result.data.every(j=>JSON.parse(j.analysis_json).verified_matching_skills.includes('Python')));pass('Source filtering and profile pattern evidence work in Discover');
@@ -44,6 +47,12 @@ try{
  for(let i=0;i<100;i++){const row=await db.prepare("SELECT cursor,last_completed_at FROM source_sync_state WHERE source_id='jobicy'").first();if(!row.cursor&&row.last_completed_at!=='2000-01-01T00:00:00.000Z')break;await new Promise(r=>setTimeout(r,100));}
  assert.equal((await db.prepare("SELECT COUNT(*) n FROM jobs j JOIN job_source_refs r ON r.job_id=j.id WHERE r.source_id='jobicy' AND j.availability='UNKNOWN'").first()).n,0);pass('Fresh positive verification restores unchanged jobs after stale status');
  const cache=await (await mf.getR2Bucket('FILES')).list({prefix:'jobs/feeds/'});assert.equal(cache.objects.length,0);pass('Completed cached pages are cleaned up');
+ const walk=async last=>{const from=calls.length;dated=true;await db.prepare("UPDATE source_sync_state SET last_completed_at=? WHERE source_id='himalayas'").bind(last).run();await request('/sources/himalayas/sync','POST');
+  for(let i=0;i<400;i++){const row=await db.prepare("SELECT cursor,last_completed_at,lease_token FROM source_sync_state WHERE source_id='himalayas'").first();if(!row.cursor&&!row.lease_token&&row.last_completed_at&&row.last_completed_at!==last)break;await new Promise(r=>setTimeout(r,100));}
+  return calls.slice(from).filter(x=>x.includes('himalayas.app')).map(x=>new URL(x).searchParams.get('page')).join('');};
+ assert.equal(await walk(new Date(Date.now()-4*3600000).toISOString()),'12121212');
+ assert.equal((await db.prepare("SELECT COUNT(*) n FROM job_source_refs WHERE source_id='himalayas' AND external_id LIKE '%/902'").first()).n,1);pass('A repeat Himalayas walk stops at the first already-walked page and still stores what it read');
+ dated=false;
  console.log(checks+' multi-source Worker integration checks passed.');
 }finally{await mf.dispose();}
 

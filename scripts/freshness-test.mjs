@@ -1,0 +1,36 @@
+import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+import {initialize,saveJob,settings} from '../work/runtime/apps/worker/src/store.js';
+import {personalize} from '../work/runtime/apps/worker/src/personalization.js';
+const mf=new Miniflare(convertV4MiniflareOptions({modules:true,script:'export default {fetch(){return new Response("test")}}',compatibilityDate:'2026-10-23',d1Databases:['DB']}));
+let checks=0;const pass=name=>{checks++;console.log('PASS '+name);};
+const ago=hours=>new Date(Date.now()-hours*3600000).toISOString();
+const job=(n,posted)=>({external_id:'x'+n,public_slug:null,source:'himalayas',company:'Fixture '+n,title:'Backend Engineer',description:'0-2 years of professional experience. Build Python services.',requirements:[],preferred_qualifications:[],location:'India',remote_type:'INDIA_REMOTE',allowed_countries:['India'],job_url:'https://example.test/jobs/x'+n,apply_url:'https://example.test/jobs/x'+n,posted_at:posted,first_seen_at:posted,experience_min:null,experience_max:null,skills:['Python'],salary:null,employment_type:null,seniority:null,availability:'OPEN'});
+try{
+ const DB=await mf.getD1Database('DB');for(const file of ['migrations/0001_initial.sql','migrations/0002_runtime.sql','migrations/0004_durable_work.sql','migrations/0006_read_budget.sql'])await DB.exec(readFileSync(file,'utf8').replace(/--[^\n]*/g,'').replace(/\r?\n/g,' '));
+ const FILES={put:async()=>{},get:async()=>null,delete:async()=>{}},env={DB,FILES,MULTI_USER:'enabled'};
+ const interval=async()=>(await DB.prepare("SELECT json_extract(config_json,'$.interval') n FROM job_sources WHERE id='himalayas'").first()).n;
+ const completed=async()=>(await DB.prepare("SELECT last_completed_at t FROM source_sync_state WHERE source_id='himalayas'").first()).t;
+ await initialize(env,'owner','owner@example.test');assert.equal(await interval(),180);
+ await DB.batch([DB.prepare("UPDATE job_sources SET enabled=0,config_json=json_set(config_json,'$.interval',1440) WHERE id='himalayas'"),DB.prepare("UPDATE source_sync_state SET last_completed_at=? WHERE source_id='himalayas'").bind(ago(1))]);
+ const member={...env,USER_ID:'account_fixture'};await initialize(member,'account_fixture','member@example.test');
+ assert.equal(await interval(),180);assert.equal(await completed(),null);assert.equal((await DB.prepare("SELECT enabled FROM job_sources WHERE id='himalayas'").first()).enabled,0);
+ const kept=ago(1);await DB.prepare("UPDATE source_sync_state SET last_completed_at=? WHERE source_id='himalayas'").bind(kept).run();
+ await initialize({...env,USER_ID:'account_second'},'account_second','second@example.test');assert.equal(await completed(),kept);
+ pass('existing databases move from the daily Himalayas interval once, keeping the enabled choice');
+ const config=await settings(env);
+ for(let i=0;i<90;i++)await saveJob(env,job(i,ago(60)),config);
+ await DB.prepare('UPDATE jobs SET first_seen_at=?1,updated_at=?1').bind(ago(50)).run();
+ assert.equal((await personalize(member)).more,true);
+ const fresh=await saveJob(env,job('fresh',ago(1)),config);
+ const decided=async id=>(await DB.prepare("SELECT COUNT(*) n FROM job_decisions WHERE user_id='account_fixture' AND job_id=?").bind(id).first()).n;
+ assert.equal(await decided(fresh.id),0);assert.equal((await personalize(member)).more,true);assert.equal(await decided(fresh.id),1);
+ pass('a new job is personalized on the next page read, ahead of the older backlog');
+ let reads=0;while((await personalize(member)).more)assert.ok(++reads<10);
+ assert.equal((await DB.prepare("SELECT COUNT(*) n FROM job_decisions WHERE user_id='account_fixture'").first()).n,91);pass('the backlog still completes with every job decided');
+ const posted=async()=>(await DB.prepare('SELECT posted_at t FROM jobs WHERE id=?').bind(fresh.id).first()).t;
+ const newer=ago(0),older=ago(30);await saveJob(env,job('fresh',newer),config);assert.equal(await posted(),newer);await saveJob(env,job('fresh',older),config);assert.equal(await posted(),newer);await saveJob(env,job('fresh',null),config);assert.equal(await posted(),newer);
+ pass('a republished listing keeps its newest posting date, so retention does not prune it early');
+ console.log(checks+' freshness checks passed.');
+}finally{await mf.dispose();}

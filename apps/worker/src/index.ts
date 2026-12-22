@@ -142,6 +142,8 @@ app.patch('/api/v1/settings',async c=>{
   // Batched by primary key: one D1 round trip per hundred jobs instead of one per job.
   const updates=rows.results.map(row=>{const j=JSON.parse(row.normalized_json) as NormalizedJob,e=experience(j,input.maximum_experience,data),l=location(j,data);return c.env.DB.prepare('UPDATE jobs SET experience_status=?,experience_min=?,experience_max=?,location_status=?,location_reason=?,role_status=?,decision_settings_revision=? WHERE id=?').bind(e.classification,e.min_years,e.max_years,l.status,l.reason,roleAllowed(j.title,data)?'ELIGIBLE':'NOT_ELIGIBLE',input.revision+1,row.id);});
   for(let i=0;i<updates.length;i+=100)await c.env.DB.batch(updates.slice(i,i+100));
+  // Listings the old filters skipped were never stored: walk the whole window again.
+  await c.env.DB.prepare("UPDATE source_sync_state SET last_completed_at=NULL WHERE source_id='himalayas'").run();
   c.executionCtx.waitUntil(reanalyze(c.env));return c.json({data:updated});
 });
 async function reanalyze(env:Env) { if(env.MULTI_USER!=='enabled'||owner(env)===OWNER)await refreshPatternMatches(env); }

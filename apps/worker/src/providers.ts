@@ -6,8 +6,11 @@ import { fetchPublicBoard } from './public-boards';
 export const providers=['himalayas','jobicy','remotive','greenhouse','lever','ashby','workday','smartrecruiters','workable','arbeitnow','remoteok'] as const;
 export type Provider=typeof providers[number];
 export interface Feed {id:string;name:string;provider:Provider;board?:string;company?:string;host?:string;site?:string;url?:string;interval:number;}
+// Each search is walked in turn. Extra terms such as fresher, intern and junior
+// were measured against the live API and only returned jobs these already find.
+export const HIMALAYAS_QUERIES=['engineer','developer','SDE','full stack'];
 export const INITIAL_FEEDS:Feed[]=[
-  {id:'himalayas',name:'Himalayas',provider:'himalayas',interval:1440},
+  {id:'himalayas',name:'Himalayas',provider:'himalayas',interval:180},
   {id:'jobicy',name:'Jobicy',provider:'jobicy',interval:360},
   {id:'remotive',name:'Remotive',provider:'remotive',interval:360},
   {id:'greenhouse:stripe',name:'Stripe · Greenhouse',provider:'greenhouse',board:'stripe',company:'Stripe',interval:360},
@@ -65,8 +68,8 @@ export async function fetchFeed(feed:Feed,cursor:string|null):Promise<{jobs:unkn
   }
   let url:URL;
   if(feed.provider==='himalayas'){
-    const position=cursor?z.object({query:z.number().int().min(0).max(2),page:z.number().int().min(1)}).parse(JSON.parse(cursor)):{query:0,page:1};
-    url=new URL('https://himalayas.app/jobs/api/search');url.search=new URLSearchParams({q:['engineer','developer','SDE'][position.query],country:'IN',sort:'recent',page:String(position.page)}).toString();
+    const position=cursor?z.object({query:z.number().int().min(0).max(HIMALAYAS_QUERIES.length-1),page:z.number().int().min(1)}).parse(JSON.parse(cursor)):{query:0,page:1};
+    url=new URL('https://himalayas.app/jobs/api/search');url.search=new URLSearchParams({q:HIMALAYAS_QUERIES[position.query],country:'IN',sort:'recent',page:String(position.page)}).toString();
   }
   else if(feed.provider==='jobicy'){url=new URL('https://jobicy.com/api/jobs');url.searchParams.set('industry','engineering');url.searchParams.set('count','100');if(cursor)url.searchParams.set('cursor',cursor);}
   else if(feed.provider==='remotive')url=new URL('https://remotive.com/api/remote-jobs?category=software-dev');
@@ -83,7 +86,7 @@ export async function fetchFeed(feed:Feed,cursor:string|null):Promise<{jobs:unkn
   if(result.nextCursor&&result.nextCursor===cursor)throw new FeedError('REPEATED_CURSOR');
   if(feed.provider==='himalayas'){
     const position=cursor?JSON.parse(cursor):{query:0,page:1};
-    return {jobs:result.jobs,next:result.jobs.length?JSON.stringify({...position,page:position.page+1}):position.query<2?JSON.stringify({query:position.query+1,page:1}):null};
+    return {jobs:result.jobs,next:result.jobs.length?JSON.stringify({...position,page:position.page+1}):position.query<HIMALAYAS_QUERIES.length-1?JSON.stringify({query:position.query+1,page:1}):null};
   }
   return {jobs:result.jobs,next:result.nextCursor??null};
 }

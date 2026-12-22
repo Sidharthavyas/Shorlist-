@@ -4,19 +4,22 @@ import { deliverNotifications } from './pipeline';
 import type { NormalizedJob } from '../../../contracts/domain';
 import { roleAllowed, MATCH_ENGINE } from './domain';
 import { owner } from './env';
-import { fetchFeed, normalizeFeed, FeedError, type Feed } from './providers';
+import { fetchFeed, normalizeFeed, FeedError, HIMALAYAS_QUERIES, type Feed } from './providers';
 
 type Cursor={pageKey?:string;offset:number;upstream:string|null;next?:string|null;v?:number;};
 // Per invocation: private-storage uploads are external subrequests (the free
 // plan allows 50), and every saved job costs one to three D1 calls.
 const MAX_UPLOADS=35, MAX_JOBS=150;
+// Repeat walks go back this far past the previous one, so listings that reach
+// the feed late or slightly out of order are still picked up.
+const WALK_OVERLAP=24*3600000;
 export async function syncFeed(env:Env,id:string){
   const row=await env.DB.prepare('SELECT * FROM job_sources WHERE id=? AND enabled=1').bind(id).first<{id:string;name:string;config_json:string}>();
   if(!row)return {state:'DISABLED'};
   const feed={...JSON.parse(row.config_json),id:row.id,name:row.name} as Feed;
   if(!feed.provider)return {state:'NOT_CONFIGURED'};
   const t=now(),token=crypto.randomUUID();
-  const lease=await env.DB.prepare('UPDATE source_sync_state SET lease_token=?,lease_until=?,queued_until=NULL,run_started_at=COALESCE(run_started_at,?) WHERE source_id=? AND (lease_until IS NULL OR lease_until<?) AND (next_retry_at IS NULL OR next_retry_at<=?) AND (cursor IS NOT NULL OR last_completed_at IS NULL OR last_completed_at<=?) RETURNING *').bind(token,new Date(Date.now()+120000).toISOString(),t,id,t,t,new Date(Date.now()-feed.interval*60000).toISOString()).first<{cursor:string|null;counters_json:string;run_started_at:string}>();
+  const lease=await env.DB.prepare('UPDATE source_sync_state SET lease_token=?,lease_until=?,queued_until=NULL,run_started_at=COALESCE(run_started_at,?) WHERE source_id=? AND (lease_until IS NULL OR lease_until<?) AND (next_retry_at IS NULL OR next_retry_at<=?) AND (cursor IS NOT NULL OR last_completed_at IS NULL OR last_completed_at<=?) RETURNING *').bind(token,new Date(Date.now()+120000).toISOString(),t,id,t,t,new Date(Date.now()-feed.interval*60000).toISOString()).first<{cursor:string|null;counters_json:string;run_started_at:string;last_completed_at:string|null}>();
   if(!lease)return {state:'BUSY_OR_NOT_DUE'};
   const cursor:Cursor=lease.cursor?JSON.parse(lease.cursor):{offset:0,upstream:null};
   const counters=lease.cursor?JSON.parse(lease.counters_json):{fetched:0,stored:0,duplicates:0,invalid_records:0,skipped:0,pages:0};
@@ -35,21 +38,22 @@ export async function syncFeed(env:Env,id:string){
       // Filter the whole page once, before anything is stored. Most board
       // listings are non-engineering or senior roles and never need a write.
       const page=await fetchFeed(feed,cursor.upstream);cursor.next=page.next;cursor.offset=0;counters.pages++;
-      let invalid=0,valid=0,stale=0;
+      let invalid=0,valid=0,old=0;
+      const reached=lease.last_completed_at?Date.parse(lease.last_completed_at)-WALK_OVERLAP:0;
       for(let i=0;i<page.jobs.length;i++){
         counters.fetched++;
         let job;try{job=normalizeFeed(feed,page.jobs[i],lease.run_started_at);}catch{invalid++;counters.invalid_records++;if(invalid<=3)await env.FILES.put(`jobs/quarantine/${id}/${token}-${i}.json`,JSON.stringify(page.jobs[i]),{expiresAt:dayLater});continue;}
-        if(job)valid++;
-        if(job&&staleJob(env,job)){stale++;counters.skipped++;continue;}
+        if(job){valid++;if(staleJob(env,job)||Date.parse(job.posted_at??'')<reached)old++;}
+        if(job&&staleJob(env,job)){counters.skipped++;continue;}
         if(!job||!roleAllowed(job.title,config.data)){counters.skipped++;continue;}
         candidates.push({raw:page.jobs[i],job});
       }
       if(page.jobs.length>3&&invalid>page.jobs.length/2)throw new FeedError('SOURCE_SCHEMA_DRIFT');
-      // These feeds are newest-first: a page of only old listings means every
-      // later page is older still, so stop walking it.
-      if(valid>0&&stale===valid&&cursor.next){
+      // These feeds are newest-first: a page of only old or already-walked
+      // listings means every later page is older still, so stop walking it.
+      if(valid>0&&old===valid&&cursor.next){
         if(feed.provider==='jobicy')cursor.next=null;
-        else if(feed.provider==='himalayas'){const position=cursor.upstream?JSON.parse(cursor.upstream) as {query:number}:{query:0};cursor.next=position.query<2?JSON.stringify({query:position.query+1,page:1}):null;}
+        else if(feed.provider==='himalayas'){const position=cursor.upstream?JSON.parse(cursor.upstream) as {query:number}:{query:0};cursor.next=position.query<HIMALAYAS_QUERIES.length-1?JSON.stringify({query:position.query+1,page:1}):null;}
       }
     }
     let i=cursor.offset,uploads=0,processed=0,notify=false;
@@ -67,7 +71,7 @@ export async function syncFeed(env:Env,id:string){
       await env.FILES.put(pageKey,JSON.stringify(candidates.slice(i).map(x=>x.raw)),{expiresAt:dayLater});
       next={pageKey,offset:0,upstream:cursor.upstream,next:cursor.next,v:2};
     }
-    // Himalayas asks for a daily feed walk; spread page requests across the queue.
+    // Spread Himalayas page requests across the queue to stay under its rate limit.
     const continuationDelay=feed.provider==='himalayas'&&pageDone?2:0;
     await env.DB.prepare('UPDATE source_sync_state SET cursor=?,last_completed_at=CASE WHEN ? THEN ? ELSE last_completed_at END,run_started_at=CASE WHEN ? THEN NULL ELSE run_started_at END,lease_token=NULL,lease_until=NULL,next_retry_at=NULL,last_error_code=NULL,counters_json=? WHERE source_id=? AND lease_token=?').bind(complete?null:JSON.stringify(next),complete?1:0,now(),complete?1:0,JSON.stringify(counters),id,token).run();
     if(notify)await deliverNotifications(env);
