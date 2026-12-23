@@ -40,3 +40,12 @@ test('Vercel proxy preserves raw uploads, cookies and redirects while stripping 
   assert.equal(result.status,303);assert.equal(result.headers.get('Location'),'/');assert.match(result.headers.get('Set-Cookie'),/HttpOnly/);assert.equal(result.headers.get('Cache-Control'),'private, no-store');
  }finally{globalThis.fetch=original;delete process.env.SHORTLIST_BACKEND_URL;delete process.env.DEPLOYMENT_PROXY_SECRET;}
 });
+test('a full MongoDB still runs cleanup and keeps files reachable when index creation is refused',async()=>{
+ const {prepareStorage}=await import('../../server/mongo-storage.mjs');
+ const calls=[],refuse=name=>async()=>{calls.push(name);throw Object.assign(Error('you are over your space quota'),{code:8000});};
+ const collection=name=>({findOne:async()=>null,deleteMany:async()=>{calls.push(name+'.delete');return {deletedCount:1};},updateMany:refuse(name+'.update'),updateOne:refuse(name+'.updateOne'),createIndex:refuse(name+'.index')});
+ const original=console.error;console.error=()=>{};
+ try{await prepareStorage({collection},1000);}finally{console.error=original;}
+ assert.equal(calls.filter(x=>x==='private_files.delete').length,2);assert.equal(calls.filter(x=>x==='job_catalog.delete').length,2);
+ assert.ok(calls.indexOf('private_files.update')>calls.lastIndexOf('job_catalog.delete'));assert.ok(!calls.some(x=>/^(?!private_files|job_catalog)/.test(x)));
+});

@@ -7,6 +7,9 @@
   "functions": {
     "api/backend.mjs": {
       "maxDuration": 120
+    },
+    "api/storage.mjs": {
+      "maxDuration": 60
     }
   },
   "routes": [

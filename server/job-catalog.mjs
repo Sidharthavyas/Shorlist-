@@ -8,7 +8,7 @@ export async function catalogCollection(){
  if(!process.env.MONGODB_URI)throw Error('MONGODB_NOT_CONFIGURED');
  connection??=new MongoClient(process.env.MONGODB_URI,{maxPoolSize:5,serverSelectionTimeoutMS:8000,connectTimeoutMS:8000}).connect().catch(error=>{connection=undefined;throw error;});
  const collection=(await connection).db(process.env.MONGODB_DATABASE||'shortlist').collection('job_catalog');
- indexes??=Promise.all([collection.createIndex({experience_status:1,role_status:1,location_status:1,cached_at:-1,id:1}),collection.createIndex({source:1,cached_at:-1}),collection.createIndex({id:1},{unique:true}),collection.createIndex({expiresAt:1},{expireAfterSeconds:0})]).catch(error=>{indexes=undefined;throw error;});await indexes;return collection;
+ indexes??=Promise.all([collection.createIndex({experience_status:1,role_status:1,location_status:1,cached_at:-1,id:1}),collection.createIndex({source:1,cached_at:-1}),collection.createIndex({id:1},{unique:true}),collection.createIndex({expiresAt:1},{expireAfterSeconds:0})]).catch(error=>{console.warn(JSON.stringify({event:'catalog_index_error',code:error?.code??null}));});await indexes;return collection;
 }
 export async function mirrorCatalog(row,collection){
  if(!row||row.source==='manual'||row.is_sample!==0||!/^[-a-f0-9]{36}$/i.test(row.id??'')||typeof row.description!=='string'||!/^https?:\/\//.test(row.job_url??''))return false;
@@ -46,9 +46,12 @@ export async function pruneExpiredJobData(db,retention=retentionMs()){
  const files=db.collection('private_files'),catalog=db.collection('job_catalog'),now=new Date(),cutoff=new Date(now.getTime()-retention),iso=cutoff.toISOString(),jobs={key:{$regex:'^jobs/'}},unstamped={expiresAt:{$exists:false}};
  const deleted={files:0,catalog:0},stamped={files:0,catalog:0};
  deleted.files+=(await files.deleteMany({...jobs,...unstamped,$or:[{updatedAt:{$lt:cutoff}},{updatedAt:{$exists:false}}]})).deletedCount;
- stamped.files+=(await files.updateMany({...jobs,...unstamped},[{$set:{expiresAt:{$add:['$updatedAt',retention]}}}])).modifiedCount;
- deleted.files+=(await files.deleteMany({...jobs,expiresAt:{$lte:now}})).deletedCount;
+
  deleted.catalog+=(await catalog.deleteMany({...unstamped,$or:[{posted_at:{$type:'string',$lt:iso}},{posted_at:{$in:[null,'']},$or:[{cached_at:{$lt:iso}},{cached_at:{$exists:false}}]}]})).deletedCount;
+ deleted.files+=(await files.deleteMany({...jobs,expiresAt:{$lte:now}})).deletedCount;
+ deleted.catalog+=(await catalog.deleteMany({expiresAt:{$lte:now}})).deletedCount;
+ // Every deletion comes first: a full database can refuse updates and indexes.
+ stamped.files+=(await files.updateMany({...jobs,...unstamped},[{$set:{expiresAt:{$add:['$updatedAt',retention]}}}])).modifiedCount;
  stamped.catalog+=(await catalog.updateMany(unstamped,[{$set:{expiresAt:{$add:[{$ifNull:[{$dateFromString:{dateString:'$posted_at',onError:null,onNull:null}},{$dateFromString:{dateString:'$cached_at',onError:'$$NOW',onNull:'$$NOW'}}]},retention]}}}])).modifiedCount;
  deleted.catalog+=(await catalog.deleteMany({expiresAt:{$lte:now}})).deletedCount;
  await Promise.all([files.createIndex({expiresAt:1},{expireAfterSeconds:0}),catalog.createIndex({expiresAt:1},{expireAfterSeconds:0})]);

@@ -195,6 +195,11 @@ async function processTask(env:Env,body:TaskMessage){
   if(body.kind==='GMAIL_SYNC')return pollGmail(env);
   if(body.kind==='SHEETS_SYNC')return syncSheets(env);
   if(body.kind==='NOTIFICATIONS')return deliverNotifications(env);
+  if(body.kind==='PRUNE_JOBS'){
+    // Every six hours, or every two while a backlog remains.
+    if(await pruneJobs(env)>=PRUNE_BATCH*PRUNE_ROUNDS)await env.DB.prepare("UPDATE work_runtime SET blocked_until=? WHERE id='job-prune'").bind(new Date(Date.now()+2*3600000).toISOString()).run();
+    return;
+  }
   if(body.kind==='VERIFY_JOBS')return verifyAvailability(env);
   if(body.task_id&&body.entity_id&&body.entity_revision!==undefined&&body.settings_revision!==undefined)return analyzeTask(env,{task_id:body.task_id,entity_id:body.entity_id,entity_revision:body.entity_revision,settings_revision:body.settings_revision});
   throw Error('INVALID_TASK');
@@ -216,6 +221,9 @@ export default {
     const env=queueEnv(storageEnv(bindings));
     ctx.waitUntil((async()=>{
       await initialize(env,'scheduled-owner',env.OWNER_EMAIL??'owner@example.test');
+      // Without the native queue, work waits in D1. Run one piece of it instead of
+      // a sweep: both together would exceed the free 50 queries per invocation.
+      if((await drainWork(env,body=>processTask(env,body))).state!=='IDLE')return;
       const t=now();
       // 14 minutes, not 15: cron start jitter must not skip every other sweep.
       const due=await env.DB.prepare("INSERT INTO work_runtime(id,blocked_until) VALUES('source-sweep',?) ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until WHERE work_runtime.blocked_until<=? RETURNING id").bind(new Date(Date.now()+14*60000).toISOString(),t).first();
@@ -229,11 +237,10 @@ export default {
         const kinds=[...(freehire?.enabled?['SYNC_SOURCE','VERIFY_JOBS']:[]),...(linked.has('gmail')?['GMAIL_SYNC']:[]),...(linked.has('sheets')?['SHEETS_SYNC']:[]),...(env.TELEGRAM_BOT_TOKEN&&env.TELEGRAM_CHAT_ID?['NOTIFICATIONS']:[])];
         for(const kind of kinds)await env.TASKS.send({kind});
       }
-      // Retention cleanup runs every six hours, or every two while a backlog
-      // remains (each run deletes a bounded number of jobs).
+      // Retention cleanup is a task of its own, for its own query budget.
       const prune=await env.DB.prepare("INSERT INTO work_runtime(id,blocked_until) VALUES('job-prune',?) ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until WHERE work_runtime.blocked_until<=? RETURNING id").bind(new Date(Date.now()+6*3600000).toISOString(),t).first();
-      if(prune&&await pruneJobs(env)>=PRUNE_BATCH*PRUNE_ROUNDS)await env.DB.prepare("UPDATE work_runtime SET blocked_until=? WHERE id='job-prune'").bind(new Date(Date.now()+2*3600000).toISOString()).run();
-      await dispatch(env);await drainWork(env,body=>processTask(env,body));
+      if(prune)await env.TASKS.send({kind:'PRUNE_JOBS'});
+      await dispatch(env);
     })());
   },
   async queue(batch:MessageBatch<TaskMessage>,bindings:Env){

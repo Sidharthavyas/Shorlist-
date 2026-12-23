@@ -1,7 +1,7 @@
 import type { Env } from './env';
 import { owner, OWNER } from './env';
 import { fetchPage, normalize, UpstreamError } from './source';
-import { now, saveJob, settings, staleJob, retentionMs, type SaveContext } from './store';
+import { now, saveJob, settings, staleJob, retentionMs, lookupJobs, type SaveContext } from './store';
 import { match, MATCH_ENGINE } from './domain';
 import type { NormalizedJob } from '../../../contracts/domain';
 import { ZodError } from 'zod';
@@ -23,17 +23,21 @@ export async function sync(env:Env) {
     // publication within the free Worker's subrequest budget.
     {
       const result=await fetchPage(env.FREEHIRE_API_KEY,offset,days);
-      let pageInvalid=0;
+      let pageInvalid=0;const page:{raw:unknown;job:NormalizedJob}[]=[];
       for(const raw of result.data) {
         let job:NormalizedJob;
         try{job=normalize(raw,t);}catch(error){
           if(!(error instanceof ZodError))throw error;
           pageInvalid++;invalid++;
           // A drifting schema must not turn into one private-storage upload per record.
-          if(pageInvalid<=3)await env.FILES.put(`jobs/snapshots/freehire/quarantine/${token}-${offset}-${pageInvalid}.json`,JSON.stringify({raw,validation:error.issues}),{httpMetadata:{contentType:'application/json'}});
+          if(pageInvalid<=3&&!context.storageDown)await env.FILES.put(`jobs/snapshots/freehire/quarantine/${token}-${offset}-${pageInvalid}.json`,JSON.stringify({raw,validation:error.issues}),{httpMetadata:{contentType:'application/json'}}).catch(()=>{context.storageDown=true;});
           continue;
         }
         if(staleJob(env,job)){fetched++;continue;}
+        page.push({raw,job});
+      }
+      await lookupJobs(env,context,'freehire',page.map(x=>x.job));
+      for(const {raw,job} of page){
         const saved=await saveJob(env,job,config,false,raw,context);
         fetched++; if(saved.duplicate) duplicates++; if(saved.notify) notify=true;
       }
@@ -45,7 +49,7 @@ export async function sync(env:Env) {
     }
     await env.DB.prepare("UPDATE source_sync_state SET cursor=?,last_completed_at=CASE WHEN ? THEN ? ELSE last_completed_at END,window_start=CASE WHEN ? THEN NULL ELSE window_start END,run_started_at=CASE WHEN ? THEN NULL ELSE run_started_at END,lease_token=NULL,lease_until=NULL,next_retry_at=NULL,last_error_code=NULL WHERE source_id='freehire' AND lease_token=?").bind(complete?null:String(offset),complete?1:0,lease.run_started_at ?? t,complete?1:0,complete?1:0,token).run();
     if(backoff)await env.DB.prepare("UPDATE source_sync_state SET next_retry_at=? WHERE source_id='freehire'").bind(backoff).run();
-    if(notify)await deliverNotifications(env);
+    if(notify&&env.TELEGRAM_BOT_TOKEN&&env.TELEGRAM_CHAT_ID)await env.TASKS.send({kind:'NOTIFICATIONS'});
     if(!complete&&!backoff)await env.TASKS.send({kind:'SYNC_SOURCE'});
     console.log(JSON.stringify({event:'source_sync',fetched,duplicates,complete}));
     return {state:complete?'COMPLETE':'RESUMABLE',fetched,duplicates};

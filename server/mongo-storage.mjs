@@ -3,7 +3,19 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {catalogCollection,mirrorCatalog,retentionMs,pruneOnce} from './job-catalog.mjs';
 
-let connection,ttl,cleanup;
+let connection,ready;
+// A full database can refuse new indexes while still allowing reads and deletes,
+// so cleanup runs first and neither step may block file access.
+export async function prepareStorage(db,wait=10000){
+  const report=event=>error=>console.error(JSON.stringify({event,name:error?.name??'Error',code:error?.code??null}));
+  // One-time removal of job data older than the retention window, stored before
+  // expiry existed. Bounded wait, so the Worker's request does not time out; an
+  // interrupted run repeats safely on a later cold start.
+  const cleanup=pruneOnce(db).catch(report('job_retention_cleanup_error'));
+  let timer;await Promise.race([cleanup,new Promise(resolve=>{timer=setTimeout(resolve,wait);})]);clearTimeout(timer);
+  // Only job objects get expiresAt; profile and resume files never expire.
+  await db.collection('private_files').createIndex({expiresAt:1},{expireAfterSeconds:0}).catch(report('storage_index_error'));
+}
 async function objects(){
   const uri=process.env.MONGODB_URI;
   if(!uri)throw Error('MONGODB_NOT_CONFIGURED');
@@ -12,15 +24,9 @@ async function objects(){
     connection=client.connect().catch(error=>{connection=undefined;throw error;});
   }
   const client=await connection;
-  const collection=client.db(process.env.MONGODB_DATABASE||'shortlist').collection('private_files');
-  // Only job objects get expiresAt; profile and resume files never expire.
-  ttl??=collection.createIndex({expiresAt:1},{expireAfterSeconds:0}).catch(error=>{ttl=undefined;throw error;});await ttl;
-  // One-time removal of job data older than the retention window, stored
-  // before expiry existed. Waits at most 10 s so the Worker's request does not
-  // time out; an interrupted run repeats safely on a later cold start.
-  cleanup??=pruneOnce(client.db(process.env.MONGODB_DATABASE||'shortlist')).catch(error=>{cleanup=undefined;console.error(JSON.stringify({event:'job_retention_cleanup_error',name:error?.name??'Error',code:error?.code??null}));});
-  await Promise.race([cleanup,new Promise(resolve=>setTimeout(resolve,10000))]);
-  return collection;
+  const db=client.db(process.env.MONGODB_DATABASE||'shortlist');
+  ready??=prepareStorage(db);await ready;
+  return db.collection('private_files');
 }
 function authorized(request){
   const configured=process.env.MONGO_STORAGE_SECRET;
